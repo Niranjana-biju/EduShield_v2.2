@@ -86,7 +86,9 @@ export const aiService = {
     claim: EducationClaim,
     policy: EducationPolicy
   ): Promise<DocumentAnalysisResult> {
-    const uploadedTypes = claim.documents.map(d => d.documentType);
+    const uploadedTypes = claim.documents
+      .filter(d => d.verificationStatus !== 'REJECTED')
+      .map(d => d.documentType);
     const hasUnivVerif = claim.universityVerification?.status === 'VERIFIED';
     const isPolicyActive = policy.status === 'ACTIVE';
     const isWaitingOver = new Date() >= new Date(policy.waitingPeriodEndsAt);

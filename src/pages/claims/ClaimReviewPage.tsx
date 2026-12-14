@@ -13,12 +13,13 @@ import {
   ArrowRight,
   ShieldAlert,
   Lock,
-  ArrowLeft
+  ArrowLeft,
+  Paperclip
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { ClaimsRepo, PoliciesRepo } from '../../repositories/firestoreRepo';
 import { EducationClaim, EducationPolicy, ClaimDecision } from '../../models/insurance';
-import { claimService } from '../../services/claimService';
+import { claimService, getDocumentVerificationStatus } from '../../services/claimService';
 import { paymentService } from '../../services/paymentService';
 import { formatINR, formatDate } from '../../utils/businessRules';
 import { Badge } from '../../components/common/Badge';
@@ -40,6 +41,9 @@ export const ClaimReviewPage: React.FC = () => {
   const [reasonCode, setReasonCode] = useState('CRITICAL_ILLNESS_VERIFIED');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isPaying, setIsPaying] = useState(false);
+  const [docRemarks, setDocRemarks] = useState<Record<string, string>>({});
+  const [verifyingDocId, setVerifyingDocId] = useState<string | null>(null);
+  const [isBatchVerifyingDocs, setIsBatchVerifyingDocs] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -162,6 +166,69 @@ export const ClaimReviewPage: React.FC = () => {
   const isAlreadyApproved = claim.status === 'APPROVED';
   const isAlreadyPaid = claim.status === 'PAID';
 
+  const docCounts = (claim.documents || []).reduce(
+    (acc, doc) => {
+      const s = getDocumentVerificationStatus(doc);
+      if (s === 'VERIFIED') acc.verified += 1;
+      else if (s === 'REJECTED') acc.rejected += 1;
+      else acc.pending += 1;
+      return acc;
+    },
+    { verified: 0, rejected: 0, pending: 0 }
+  );
+
+  const handleVerifyDocument = async (documentId: string, docDecision: 'VERIFIED' | 'REJECTED') => {
+    if (!claim || !user) return;
+    if (isSelfClaim) {
+      setError('Separation of Duties Violation: You cannot verify or reject documents for your own claim.');
+      return;
+    }
+
+    setVerifyingDocId(documentId);
+    setError(null);
+    try {
+      const updated = await claimService.verifyDocument(
+        claim.id,
+        documentId,
+        docDecision,
+        docRemarks[documentId] || '',
+        user
+      );
+      setClaim(updated);
+      setSuccessMsg(
+        `Document ${docDecision === 'VERIFIED' ? 'verified' : 'rejected'} and saved to claim audit record.`
+      );
+    } catch (err: any) {
+      setError(err.message || 'Failed to update document verification status');
+    } finally {
+      setVerifyingDocId(null);
+    }
+  };
+
+  const handleVerifyAllPendingDocs = async () => {
+    if (!claim || !user) return;
+    if (isSelfClaim) {
+      setError('Separation of Duties Violation: You cannot verify documents for your own claim.');
+      return;
+    }
+
+    setIsBatchVerifyingDocs(true);
+    setError(null);
+    try {
+      const updated = await claimService.verifyAllPendingDocuments(
+        claim.id,
+        'All pending uploaded documents verified upon Claims Officer dossier review.',
+        user
+      );
+      setClaim(updated);
+      setSuccessMsg('All pending uploaded documents have been verified and recorded.');
+    } catch (err: any) {
+      setError(err.message || 'Failed to verify pending documents');
+    } finally {
+      setIsBatchVerifyingDocs(false);
+    }
+  };
+
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
       {/* Top Banner */}
@@ -252,6 +319,118 @@ export const ClaimReviewPage: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* Uploaded Proof & Documents Verification */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2">
+                  <FileCheck className="w-4 h-4 text-purple-600" />
+                  <span>Uploaded Proof & Documents ({claim.documents.length})</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {docCounts.verified} Verified • {docCounts.rejected} Rejected • {docCounts.pending} Pending Verification
+                </p>
+              </div>
+              {docCounts.pending > 0 && !isSelfClaim && (
+                <button
+                  type="button"
+                  disabled={isBatchVerifyingDocs || verifyingDocId !== null}
+                  onClick={handleVerifyAllPendingDocs}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition disabled:opacity-50"
+                >
+                  {isBatchVerifyingDocs ? 'Verifying...' : `Verify All Pending (${docCounts.pending})`}
+                </button>
+              )}
+            </div>
+
+            {claim.documents.length === 0 ? (
+              <p className="text-xs text-slate-500">No supporting documents uploaded yet.</p>
+            ) : (
+              <div className="space-y-3">
+                {claim.documents.map((doc) => {
+                  const docStatus = getDocumentVerificationStatus(doc);
+                  const isBusy = verifyingDocId === doc.id || isBatchVerifyingDocs;
+                  return (
+                    <div key={doc.id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-start gap-2.5">
+                          <Paperclip className="w-4 h-4 text-slate-400 mt-0.5 flex-shrink-0" />
+                          <div>
+                            <div className="font-bold text-slate-900">{doc.fileName}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {doc.documentType} • Uploaded {formatDate(doc.uploadedAt)}
+                            </div>
+                            {(doc.verifiedByOfficerName || doc.officerRemarks) && (
+                              <div className="text-[11px] text-slate-600 mt-1">
+                                {doc.verifiedByOfficerName && (
+                                  <span className="font-semibold">{doc.verifiedByOfficerName}</span>
+                                )}
+                                {doc.verifiedAt && <span> • {formatDate(doc.verifiedAt)}</span>}
+                                {doc.officerRemarks && (
+                                  <div className="text-slate-500 italic">{doc.officerRemarks}</div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex-shrink-0">
+                          {docStatus === 'VERIFIED' ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded text-[11px] font-bold">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Verified
+                            </span>
+                          ) : docStatus === 'REJECTED' ? (
+                            <span className="inline-flex items-center gap-1 text-rose-700 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded text-[11px] font-bold">
+                              <XCircle className="w-3.5 h-3.5" />
+                              Rejected
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded text-[11px] font-medium">
+                              Pending Verification
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {!isSelfClaim && (
+                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-slate-200/70">
+                          <input
+                            type="text"
+                            disabled={isBusy}
+                            value={docRemarks[doc.id] ?? ''}
+                            onChange={(e) => setDocRemarks(prev => ({ ...prev, [doc.id]: e.target.value }))}
+                            placeholder="Review remarks or rejection reason (optional)..."
+                            aria-label={`Review remarks for ${doc.fileName}`}
+                            className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-[11px] focus:outline-none focus:ring-2 focus:ring-purple-500"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleVerifyDocument(doc.id, 'VERIFIED')}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] transition disabled:opacity-50"
+                            >
+                              {isBusy && verifyingDocId === doc.id ? 'Saving...' : 'Approve'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleVerifyDocument(doc.id, 'REJECTED')}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] transition disabled:opacity-50"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {/* Adjudication Form */}
           <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">

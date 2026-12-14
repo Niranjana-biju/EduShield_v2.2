@@ -6,6 +6,7 @@ import {
   ClaimStatus, 
   ClaimType, 
   DocumentType, 
+  DocumentVerificationStatus,
   UserProfile, 
   UniversityVerification,
   UniversityVerificationStatus
@@ -18,6 +19,95 @@ import {
 import { aiService } from './aiService';
 import { auditService } from './auditService';
 import { resolveUniversityId } from './scopedDataService';
+
+export function getDocumentVerificationStatus(
+  doc: Partial<ClaimDocument> | undefined
+): DocumentVerificationStatus {
+  if (!doc) return 'PENDING';
+  if (
+    doc.verificationStatus === 'VERIFIED' ||
+    doc.verificationStatus === 'REJECTED' ||
+    doc.verificationStatus === 'PENDING'
+  ) {
+    return doc.verificationStatus;
+  }
+  return doc.verifiedByOfficer ? 'VERIFIED' : 'PENDING';
+}
+
+export function buildSynchronizedDocumentsFromRecords(claim: EducationClaim): {
+  documents: ClaimDocument[];
+  syncedCount: number;
+  sourceReviewId?: string;
+} {
+  const docs = Array.isArray(claim.documents) ? claim.documents : [];
+  const isProcessedApproval =
+    claim.status === 'APPROVED' ||
+    claim.status === 'PAYMENT_PROCESSING' ||
+    claim.status === 'PAID';
+
+  const latestApproval = (claim.reviews || [])
+    .filter(r => r.decision === 'APPROVED')
+    .sort((a, b) => new Date(b.reviewedAt).getTime() - new Date(a.reviewedAt).getTime())[0];
+
+  if (!isProcessedApproval || !latestApproval) {
+    return {
+      documents: docs.map(doc => {
+        const status = getDocumentVerificationStatus(doc);
+        return {
+          ...doc,
+          verifiedByOfficer: status === 'VERIFIED',
+          verificationStatus: status
+        };
+      }),
+      syncedCount: 0
+    };
+  }
+
+  let syncedCount = 0;
+  const approvalTime = latestApproval.reviewedAt ? new Date(latestApproval.reviewedAt).getTime() : NaN;
+
+  const synchronizedDocs = docs.map(doc => {
+    const currentStatus = getDocumentVerificationStatus(doc);
+    if (currentStatus !== 'PENDING') {
+      return {
+        ...doc,
+        verifiedByOfficer: currentStatus === 'VERIFIED',
+        verificationStatus: currentStatus
+      };
+    }
+
+    const uploadedTime = doc.uploadedAt ? new Date(doc.uploadedAt).getTime() : NaN;
+    const uploadedBeforeApproval =
+      Number.isNaN(approvalTime) || Number.isNaN(uploadedTime) || uploadedTime <= approvalTime;
+
+    if (!uploadedBeforeApproval) {
+      return {
+        ...doc,
+        verifiedByOfficer: false,
+        verificationStatus: 'PENDING' as DocumentVerificationStatus
+      };
+    }
+
+    syncedCount += 1;
+    return {
+      ...doc,
+      verifiedByOfficer: true,
+      verificationStatus: 'VERIFIED' as DocumentVerificationStatus,
+      verifiedAt: latestApproval.reviewedAt,
+      verifiedByOfficerId: latestApproval.officerId,
+      verifiedByOfficerName: latestApproval.officerName,
+      officerRemarks:
+        doc.officerRemarks ||
+        `Verified during claim approval review (${latestApproval.id})`
+    };
+  });
+
+  return {
+    documents: synchronizedDocs,
+    syncedCount,
+    sourceReviewId: syncedCount > 0 ? latestApproval.id : undefined
+  };
+}
 
 export interface SubmitClaimInput {
   policyId: string;
@@ -58,6 +148,7 @@ export const claimService = {
       fileUrl: doc.fileUrl,
       uploadedAt: now,
       verifiedByOfficer: false,
+      verificationStatus: 'PENDING',
     }));
 
     // Initial university verification placeholder
@@ -163,6 +254,7 @@ export const claimService = {
       fileUrl: document.fileUrl,
       uploadedAt: new Date().toISOString(),
       verifiedByOfficer: false,
+      verificationStatus: 'PENDING',
     };
 
     const updatedDocs = [...claim.documents, newDoc];
@@ -406,6 +498,230 @@ export const claimService = {
     });
 
     return updated!;
+  },
+
+  async verifyDocument(
+    claimId: string,
+    documentId: string,
+    decision: 'VERIFIED' | 'REJECTED',
+    remarks: string,
+    officer: UserProfile
+  ): Promise<EducationClaim> {
+    if (officer.role !== 'claims_officer' && officer.role !== 'admin') {
+      throw new Error('Unauthorized Operation: Only authorized Claims Officers or Administrators may verify or reject claim documents.');
+    }
+
+    const claim = await ClaimsRepo.getById(claimId);
+    if (!claim) throw new Error('Claim not found');
+
+    if (claim.guardianId === officer.id) {
+      throw new Error('Separation of Duties Violation: You cannot verify or reject documents for your own family claim.');
+    }
+
+    const targetDoc = (claim.documents || []).find(d => d.id === documentId);
+    if (!targetDoc) throw new Error('Document not found on claim');
+
+    const now = new Date().toISOString();
+    const cleanRemarks = remarks.trim() || (
+      decision === 'VERIFIED'
+        ? `Document verified by ${officer.displayName}`
+        : `Document rejected by ${officer.displayName}`
+    );
+
+    const updatedDocs: ClaimDocument[] = (claim.documents || []).map(doc => {
+      if (doc.id !== documentId) {
+        const status = getDocumentVerificationStatus(doc);
+        return {
+          ...doc,
+          verifiedByOfficer: status === 'VERIFIED',
+          verificationStatus: status
+        };
+      }
+      return {
+        ...doc,
+        verifiedByOfficer: decision === 'VERIFIED',
+        verificationStatus: decision,
+        verifiedAt: now,
+        verifiedByOfficerId: officer.id,
+        verifiedByOfficerName: officer.displayName,
+        officerRemarks: cleanRemarks
+      };
+    });
+
+    let readinessScore = claim.readinessScore;
+    try {
+      const policy = await PoliciesRepo.getById(claim.policyId);
+      if (policy) {
+        const analysis = await aiService.analyzeClaimDocuments({ ...claim, documents: updatedDocs }, policy);
+        readinessScore = analysis.claimReadinessScore;
+      }
+    } catch (readinessErr) {
+      console.warn('Readiness recalculation warning during document review:', readinessErr);
+    }
+
+    const updated = await ClaimsRepo.update(claimId, {
+      documents: updatedDocs,
+      readinessScore,
+      updatedAt: now
+    });
+
+    await auditService.log(
+      decision === 'VERIFIED' ? 'CLAIM_DOCUMENT_VERIFIED' : 'CLAIM_DOCUMENT_REJECTED',
+      'CLAIM',
+      claimId,
+      { id: officer.id, name: officer.displayName, role: officer.role },
+      `Document "${targetDoc.fileName}" (${targetDoc.documentType}) marked ${decision}. Remarks: ${cleanRemarks}`
+    );
+
+    try {
+      await NotificationsRepo.create({
+        id: 'notif_' + Date.now(),
+        userId: claim.guardianId,
+        title: `Claim ${claim.claimNumber}: Document ${decision === 'VERIFIED' ? 'Verified' : 'Rejected'}`,
+        message: `${targetDoc.fileName} was marked ${decision === 'VERIFIED' ? 'Verified' : 'Rejected'} by ${officer.displayName}. ${cleanRemarks}`,
+        type: decision === 'VERIFIED' ? 'SUCCESS' : 'WARNING',
+        read: false,
+        linkUrl: `/claims/${claimId}`,
+        createdAt: now
+      });
+    } catch (notifErr) {
+      console.warn('Notification write warning after document verification:', notifErr);
+    }
+
+    return {
+      ...claim,
+      ...(updated || {}),
+      documents: updatedDocs,
+      readinessScore,
+      updatedAt: now
+    };
+  },
+
+  async verifyAllPendingDocuments(
+    claimId: string,
+    remarks: string,
+    officer: UserProfile
+  ): Promise<EducationClaim> {
+    if (officer.role !== 'claims_officer' && officer.role !== 'admin') {
+      throw new Error('Unauthorized Operation: Only authorized Claims Officers or Administrators may verify claim documents.');
+    }
+
+    const claim = await ClaimsRepo.getById(claimId);
+    if (!claim) throw new Error('Claim not found');
+
+    if (claim.guardianId === officer.id) {
+      throw new Error('Separation of Duties Violation: You cannot verify documents for your own family claim.');
+    }
+
+    const pendingDocs = (claim.documents || []).filter(
+      doc => getDocumentVerificationStatus(doc) === 'PENDING'
+    );
+    if (pendingDocs.length === 0) {
+      return claim;
+    }
+
+    const now = new Date().toISOString();
+    const cleanRemarks = remarks.trim() || `Verified on document review by ${officer.displayName}`;
+
+    const updatedDocs: ClaimDocument[] = (claim.documents || []).map(doc => {
+      const currentStatus = getDocumentVerificationStatus(doc);
+      if (currentStatus !== 'PENDING') {
+        return {
+          ...doc,
+          verifiedByOfficer: currentStatus === 'VERIFIED',
+          verificationStatus: currentStatus
+        };
+      }
+      return {
+        ...doc,
+        verifiedByOfficer: true,
+        verificationStatus: 'VERIFIED',
+        verifiedAt: now,
+        verifiedByOfficerId: officer.id,
+        verifiedByOfficerName: officer.displayName,
+        officerRemarks: cleanRemarks
+      };
+    });
+
+    let readinessScore = claim.readinessScore;
+    try {
+      const policy = await PoliciesRepo.getById(claim.policyId);
+      if (policy) {
+        const analysis = await aiService.analyzeClaimDocuments({ ...claim, documents: updatedDocs }, policy);
+        readinessScore = analysis.claimReadinessScore;
+      }
+    } catch (readinessErr) {
+      console.warn('Readiness recalculation warning during batch document review:', readinessErr);
+    }
+
+    const updated = await ClaimsRepo.update(claimId, {
+      documents: updatedDocs,
+      readinessScore,
+      updatedAt: now
+    });
+
+    await auditService.log(
+      'CLAIM_DOCUMENTS_VERIFIED_BATCH',
+      'CLAIM',
+      claimId,
+      { id: officer.id, name: officer.displayName, role: officer.role },
+      `Verified ${pendingDocs.length} pending document(s) for claim ${claim.claimNumber}. Remarks: ${cleanRemarks}`
+    );
+
+    return {
+      ...claim,
+      ...(updated || {}),
+      documents: updatedDocs,
+      readinessScore,
+      updatedAt: now
+    };
+  },
+
+  async synchronizeClaimDocumentsFromReviews(
+    claimId: string,
+    actor: UserProfile
+  ): Promise<{ claim: EducationClaim; syncedCount: number }> {
+    if (actor.role !== 'claims_officer' && actor.role !== 'admin') {
+      throw new Error('Unauthorized Operation: Only authorized Claims Officers or Administrators may synchronize claim document verification records.');
+    }
+
+    const claim = await ClaimsRepo.getById(claimId);
+    if (!claim) throw new Error('Claim not found');
+
+    if (claim.guardianId === actor.id) {
+      throw new Error('Separation of Duties Violation: You cannot synchronize verification records for your own family claim.');
+    }
+
+    const { documents: synchronizedDocs, syncedCount, sourceReviewId } =
+      buildSynchronizedDocumentsFromRecords(claim);
+
+    if (syncedCount === 0) {
+      return { claim, syncedCount: 0 };
+    }
+
+    const now = new Date().toISOString();
+    const updated = await ClaimsRepo.update(claimId, {
+      documents: synchronizedDocs,
+      updatedAt: now
+    });
+
+    await auditService.log(
+      'CLAIM_DOCUMENTS_SYNCHRONIZED',
+      'CLAIM',
+      claimId,
+      { id: actor.id, name: actor.displayName, role: actor.role },
+      `Synchronized ${syncedCount} document verification status(es) for ${claim.claimNumber} from recorded approval review ${sourceReviewId}.`
+    );
+
+    return {
+      claim: {
+        ...claim,
+        ...(updated || {}),
+        documents: synchronizedDocs,
+        updatedAt: now
+      },
+      syncedCount
+    };
   },
 
   async getById(id: string): Promise<EducationClaim | null> {

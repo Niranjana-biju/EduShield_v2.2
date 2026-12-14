@@ -230,11 +230,16 @@ service cloud.firestore {
         ) &&
         (
           newData.get('status', '') != 'PAID' || (
-            oldData.get('status', '') in ['APPROVED', 'PAYMENT_PROCESSING'] &&
             oldData.get('universityVerification', null) != null &&
             oldData.get('universityVerification', {}).get('status', '') in [
               'VERIFIED', 'VERIFIED_PAID', 'VERIFIED_OUTSTANDING'
-            ]
+            ] && (
+              oldData.get('status', '') in ['APPROVED', 'PAYMENT_PROCESSING'] ||
+              (
+                oldData.get('status', '') == 'PAID' &&
+                newData.diff(oldData).affectedKeys().hasOnly(['documents', 'readinessScore', 'updatedAt'])
+              )
+            )
           )
         );
     }

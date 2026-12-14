@@ -19,7 +19,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { ClaimsRepo } from '../../repositories/firestoreRepo';
 import { resolveUniversityId } from '../../services/scopedDataService';
 import { EducationClaim, DocumentType } from '../../models/insurance';
-import { claimService } from '../../services/claimService';
+import { claimService, getDocumentVerificationStatus } from '../../services/claimService';
 import { formatINR, formatDate } from '../../utils/businessRules';
 import { Badge } from '../../components/common/Badge';
 import { Alert } from '../../components/common/Alert';
@@ -274,39 +274,67 @@ export const ClaimDetailPage: React.FC = () => {
               <h3 className="text-base font-bold text-slate-900">
                 Uploaded Proof & Documents ({claim.documents.length})
               </h3>
-              <button
-                onClick={() => setUploadDocOpen(true)}
-                className="text-xs font-semibold text-brand-600 hover:text-brand-700 flex items-center gap-1"
-              >
-                <Upload className="w-3.5 h-3.5" /> Upload File
-              </button>
+              <div className="flex items-center gap-3">
+                {(role === 'claims_officer' || role === 'admin') && (
+                  <Link
+                    to={`/claims/${claim.id}/review`}
+                    className="text-xs font-semibold text-purple-600 hover:text-purple-700"
+                  >
+                    Review Documents
+                  </Link>
+                )}
+                <button
+                  onClick={() => setUploadDocOpen(true)}
+                  className="text-xs font-semibold text-brand-600 hover:text-brand-700 flex items-center gap-1"
+                >
+                  <Upload className="w-3.5 h-3.5" /> Upload File
+                </button>
+              </div>
             </div>
 
             <div className="space-y-3">
-              {claim.documents.map((doc) => (
-                <div key={doc.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2">
-                    <Paperclip className="w-4 h-4 text-slate-400" />
-                    <div>
-                      <div className="font-bold text-slate-900">{doc.fileName}</div>
-                      <div className="text-[10px] text-slate-500">
-                        {doc.documentType} • Uploaded {formatDate(doc.uploadedAt)}
+              {claim.documents.map((doc) => {
+                const docStatus = getDocumentVerificationStatus(doc);
+                return (
+                  <div key={doc.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3 text-xs">
+                    <div className="flex items-start gap-2">
+                      <Paperclip className="w-4 h-4 text-slate-400 mt-0.5 flex-shrink-0" />
+                      <div>
+                        <div className="font-bold text-slate-900">{doc.fileName}</div>
+                        <div className="text-[10px] text-slate-500">
+                          {doc.documentType} • Uploaded {formatDate(doc.uploadedAt)}
+                        </div>
+                        {(doc.verifiedByOfficerName || doc.officerRemarks) && docStatus !== 'PENDING' && (
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {doc.verifiedByOfficerName && (
+                              <span>Reviewed by {doc.verifiedByOfficerName}</span>
+                            )}
+                            {doc.verifiedAt && <span> • {formatDate(doc.verifiedAt)}</span>}
+                            {doc.officerRemarks && (
+                              <span className="block italic text-slate-600">{doc.officerRemarks}</span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
+                    <div className="flex-shrink-0">
+                      {docStatus === 'VERIFIED' ? (
+                        <span className="text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded text-[10px] font-bold">
+                          Verified
+                        </span>
+                      ) : docStatus === 'REJECTED' ? (
+                        <span className="text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded text-[10px] font-bold">
+                          Rejected
+                        </span>
+                      ) : (
+                        <span className="text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-[10px] font-medium">
+                          Pending Verification
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div>
-                    {doc.verifiedByOfficer ? (
-                      <span className="text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded text-[10px] font-bold">
-                        Verified
-                      </span>
-                    ) : (
-                      <span className="text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-[10px] font-medium">
-                        Pending Verification
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>

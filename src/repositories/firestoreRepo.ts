@@ -113,7 +113,22 @@ export function sanitizeClaim(raw: any): EducationClaim {
     studentName: raw.studentName || 'Student',
     universityName: raw.universityName || 'University',
     guardianName: raw.guardianName || 'Parent / Guardian',
-    documents: Array.isArray(raw.documents) ? raw.documents : [],
+    documents: Array.isArray(raw.documents)
+      ? raw.documents.map((doc: any) => {
+          const explicitStatus = doc?.verificationStatus;
+          const verificationStatus =
+            explicitStatus === 'VERIFIED' || explicitStatus === 'REJECTED' || explicitStatus === 'PENDING'
+              ? explicitStatus
+              : doc?.verifiedByOfficer
+                ? 'VERIFIED'
+                : 'PENDING';
+          return {
+            ...doc,
+            verifiedByOfficer: verificationStatus === 'VERIFIED',
+            verificationStatus
+          };
+        })
+      : [],
     reviews: Array.isArray(raw.reviews) ? raw.reviews : [],
     readinessChecklist: Array.isArray(raw.readinessChecklist) ? raw.readinessChecklist : []
   };

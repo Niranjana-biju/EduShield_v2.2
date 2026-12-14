@@ -542,6 +542,8 @@ export interface EducationPolicy {
   updatedAt: string;
 }
 
+export type DocumentVerificationStatus = 'PENDING' | 'VERIFIED' | 'REJECTED';
+
 export interface ClaimDocument {
   id: string;
   claimId: string;
@@ -551,6 +553,11 @@ export interface ClaimDocument {
   fileUrl: string;
   uploadedAt: string;
   verifiedByOfficer: boolean;
+  verificationStatus?: DocumentVerificationStatus;
+  verifiedAt?: string;
+  verifiedByOfficerId?: string;
+  verifiedByOfficerName?: string;
+  officerRemarks?: string;
   aiVerificationNotes?: string;
 }
 
